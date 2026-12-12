@@ -1,3 +1,5 @@
+import os
+
 import numpy as np
 import pandas as pd
 import laspy
@@ -9,7 +11,9 @@ from pyproj import Transformer
 from scipy.spatial import cKDTree
 from scipy.stats import pearsonr, norm
 from sklearn.linear_model import LinearRegression
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 from pathlib import Path
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Union
 import warnings
 
 warnings.filterwarnings('ignore', category=UserWarning)
@@ -497,6 +501,95 @@ def plot_error_distribution(validation_z, cloud_z, output_path=None):
     return fig
 
 
+#----------------------------------------------------------------------------------
+def _ensure_dir(path: Optional[str]) -> None:
+    """Create the parent folder of an output file if it does not exist yet."""
+    folder = os.path.dirname(os.path.abspath(path)) if path else ""
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+
+
+def compute_metrics(y_true, y_pred) -> Dict[str, float]:
+    """RMSE, MAE, R2 (coefficient of determination), bias (mean error) and N."""
+    from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+
+    y_true = np.asarray(y_true, dtype="float64")
+    y_pred = np.asarray(y_pred, dtype="float64")
+    return {
+        "RMSE": float(np.sqrt(mean_squared_error(y_true, y_pred))),
+        "MAE": float(mean_absolute_error(y_true, y_pred)),
+        "R2": float(r2_score(y_true, y_pred)),
+        "Bias": float(np.mean(y_pred - y_true)),
+        "N": int(len(y_true)),
+    }
+
+
+def plot_validation(
+    y_true,
+    y_pred,
+    title: str = "External validation",
+    save_path: Optional[str] = None,
+    show: bool = True,
+):
+    """
+    Two-panel validation figure:
+      (left)  observed vs predicted depth with 1:1 line, regression line and statistics
+      (right) residual histogram (predicted - observed)
+    """
+    import matplotlib.pyplot as plt
+
+    y_true = (np.asarray(y_true, dtype="float64"))*-1
+    y_pred = (np.asarray(y_pred, dtype="float64"))*-1
+    m = compute_metrics(y_true, y_pred)
+    resid = y_pred - y_true
+
+    fig, ax = plt.subplots(1, 2, figsize=(12, 5))
+
+    hb = ax[0].hexbin(y_true, y_pred, gridsize=50, mincnt=1, cmap="viridis", bins="log")
+    lo = float(min(y_true.min(), y_pred.min()))
+    hi = float(max(y_true.max(), y_pred.max()))
+    ax[0].plot([lo, hi], [lo, hi], "r--", lw=1.5, label="1:1 line")
+    if len(y_true) > 2 and np.ptp(y_true) > 0:
+        slope, intercept = np.polyfit(y_true, y_pred, 1)
+        ax[0].plot([lo, hi], [slope * lo + intercept, slope * hi + intercept], "k-", lw=1, label="Regression")
+    ax[0].set_xlabel("Observed depth (m)")
+    ax[0].set_ylabel("Predicted depth (m)")
+    ax[0].set_title(title)
+    ax[0].set_aspect("equal", adjustable="box")
+    ax[0].legend(loc="lower right")
+    ax[0].text(
+        0.03,
+        0.97,
+        f"RMSE = {m['RMSE']:.3f} m\nMAE  = {m['MAE']:.3f} m\nR$^2$   = {m['R2']:.3f}\nBias = {m['Bias']:.3f} m\nN = {m['N']}",
+        transform=ax[0].transAxes,
+        va="top",
+        bbox=dict(boxstyle="round", fc="white", alpha=0.85),
+    )
+    fig.colorbar(hb, ax=ax[0], label="log10(count)")
+
+    ax[1].hist(resid, bins=40, color="steelblue", edgecolor="white")
+    ax[1].axvline(0, color="r", ls="--")
+    ax[1].set_xlabel("Residual: predicted - observed (m)")
+    ax[1].set_ylabel("Count")
+    ax[1].set_title("Residual distribution")
+
+    fig.tight_layout()
+    if save_path:
+        _ensure_dir(save_path)
+        fig.savefig(save_path, dpi=200, bbox_inches="tight")
+    if show:
+        plt.show()
+    return fig
+
+
+#-----------------------------------------------------------------------------------------------
+
+
+
+
+
+
+
 def validate_bathymetry(pc_source, validation_file, datum_geotiff, pc_epsg=None,
                        min_depth=0, max_depth=None, max_match_distance=None,
                        msl_reference=0, output_dir=None):
@@ -588,6 +681,7 @@ def validate_bathymetry(pc_source, validation_file, datum_geotiff, pc_epsg=None,
 
     print("\n[7/7] Calculating metrics and generating plots...")
     metrics = calculate_metrics(val_final, cloud_final)
+    # metrics = compute_metrics(val_final, cloud_final)
 
     print("\nGenerating visualizations...")
     fig1 = plot_scatter_with_regression(val_final, cloud_final,
@@ -596,7 +690,13 @@ def validate_bathymetry(pc_source, validation_file, datum_geotiff, pc_epsg=None,
                                    output_dir / "residuals_vs_depth.png")
     fig3 = plot_error_distribution(val_final, cloud_final,
                                    output_dir / "error_distribution.png")
-    
+    fig4 = plot_validation(
+                        val_final,
+                        cloud_final,
+                        title=f"SfM-MVS Point Cloud vs USV-SBES External validation",
+                        save_path=output_dir / "external_validation.png",
+                    )
+   
     print("\nSaving results...")
     results_df = pd.DataFrame({
         'validation_x': val_xyz[final_mask, 0],
